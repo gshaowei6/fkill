@@ -196,6 +196,47 @@ const getCurrentProcessParentsPID = processes => {
 	return pids;
 };
 
+const getDescendantProcessIds = (processes, parentPid) => {
+	const childPidsByParentPid = new Map();
+
+	for (const {pid, ppid} of processes) {
+		if (!childPidsByParentPid.has(ppid)) {
+			childPidsByParentPid.set(ppid, []);
+		}
+
+		childPidsByParentPid.get(ppid).push(pid);
+	}
+
+	const descendants = [];
+	const queue = [...(childPidsByParentPid.get(parentPid) ?? [])];
+
+	while (queue.length > 0) {
+		const pid = queue.shift();
+		descendants.push(pid);
+		queue.push(...(childPidsByParentPid.get(pid) ?? []));
+	}
+
+	return descendants.reverse();
+};
+
+const shouldKillProcessTree = (input, options) =>
+	process.platform !== 'win32'
+	&& options.tree !== false
+	&& Number.isInteger(input)
+	&& input > 0;
+
+const killProcessTree = async (pid, options) => {
+	const processes = await psList();
+	const protectedPids = new Set(getCurrentProcessParentsPID(processes));
+	const descendantPids = getDescendantProcessIds(processes, pid)
+		.filter(descendantPid => !protectedPids.has(descendantPid));
+	const processTreePids = [...descendantPids, pid];
+
+	await Promise.all(processTreePids.map(async processTreePid => {
+		await kill(processTreePid, options);
+	}));
+};
+
 const waitForProcessExit = async (parsedInputsMap, timeout, silent) => {
 	const endTime = Date.now() + timeout;
 	let interval = ALIVE_CHECK_MIN_INTERVAL;
@@ -243,6 +284,11 @@ const killWithLimits = async (input, options) => {
 				await kill(ps.pid, options);
 			}
 		}));
+		return;
+	}
+
+	if (shouldKillProcessTree(input, options)) {
+		await killProcessTree(input, options);
 		return;
 	}
 

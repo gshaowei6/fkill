@@ -31,6 +31,33 @@ async function waitForReady(pid) {
 	}
 }
 
+async function waitForTreeReady(pid) {
+	const readyFile = path.join(os.tmpdir(), `fkill-tree-ready-${pid}`);
+	const timeout = 2000;
+	const start = Date.now();
+	while (!fs.existsSync(readyFile)) {
+		if (Date.now() - start > timeout) {
+			throw new Error(`Process tree ${pid} did not become ready within ${timeout}ms`);
+		}
+
+		await delay(10); // eslint-disable-line no-await-in-loop
+	}
+
+	const {childPid} = JSON.parse(fs.readFileSync(readyFile, 'utf8'));
+	fs.unlinkSync(readyFile);
+
+	return childPid;
+}
+
+const setPlatform = platform => {
+	const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+	Object.defineProperty(process, 'platform', {value: platform});
+
+	return () => {
+		Object.defineProperty(process, 'platform', descriptor);
+	};
+};
+
 test('pid', async () => {
 	const pid = await noopProcess();
 	await fkill(pid, {force: true});
@@ -130,11 +157,15 @@ test('don\'t kill self', async () => {
 	const pid = await noopProcess();
 	Object.defineProperty(process, 'pid', {value: pid});
 
-	await fkill(process.pid);
+	try {
+		await fkill(process.pid);
 
-	await delay(100);
-	assert.strictEqual(await processExists(pid), true);
-	Object.defineProperty(process, 'pid', {value: originalFkillPid});
+		await delay(100);
+		assert.strictEqual(await processExists(pid), true);
+	} finally {
+		Object.defineProperty(process, 'pid', {value: originalFkillPid});
+		await fkill(pid, {force: true, silent: true});
+	}
 });
 
 test('don\'t kill `fkill` when killing `node` or `node.exe`', async () => {
@@ -146,6 +177,48 @@ test('ignore ignore-case for pid', async () => {
 	const pid = await noopProcess();
 	await fkill(pid, {force: true, ignoreCase: true});
 	await noopProcessKilled(pid);
+});
+
+test('non-Windows tree kill targets child processes', async () => {
+	const fakeBinDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'fkill-fake-bin-'));
+	const logPath = path.join(fakeBinDirectory, 'kill.log');
+	const fakeKillPath = path.join(fakeBinDirectory, 'kill.cmd');
+	const fakeKillUnixPath = path.join(fakeBinDirectory, 'kill');
+	fs.writeFileSync(fakeKillPath, '@echo off\r\necho %*>>"%FKILL_FAKE_KILL_LOG%"\r\nexit /b 0\r\n');
+	fs.writeFileSync(fakeKillUnixPath, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$FKILL_FAKE_KILL_LOG"\n');
+	fs.chmodSync(fakeKillUnixPath, 0o755);
+
+	const previousPath = process.env.PATH;
+	const previousLogPath = process.env.FKILL_FAKE_KILL_LOG;
+	process.env.PATH = `${fakeBinDirectory}${path.delimiter}${previousPath}`;
+	process.env.FKILL_FAKE_KILL_LOG = logPath;
+
+	const parent = childProcess.spawn(process.execPath, ['fixture-tree-parent.js']);
+	const {pid} = parent;
+	let childPid;
+	let restorePlatform = () => {};
+
+	try {
+		childPid = await waitForTreeReady(pid);
+		restorePlatform = setPlatform('linux');
+		const {default: linuxFkill} = await import(`./index.js?fake-linux-tree=${Date.now()}`);
+
+		await linuxFkill(pid, {force: true});
+
+		const killLog = fs.readFileSync(logPath, 'utf8');
+		assert.match(killLog, new RegExp(`\\b${childPid}\\b`));
+		assert.match(killLog, new RegExp(`\\b${pid}\\b`));
+	} finally {
+		process.env.PATH = previousPath;
+		if (previousLogPath === undefined) {
+			delete process.env.FKILL_FAKE_KILL_LOG;
+		} else {
+			process.env.FKILL_FAKE_KILL_LOG = previousLogPath;
+		}
+
+		restorePlatform();
+		await fkill(childPid === undefined ? pid : [pid, childPid], {force: true, silent: true});
+	}
 });
 
 test('kill from port', async () => {
